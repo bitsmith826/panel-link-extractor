@@ -286,7 +286,7 @@ async def sync_link_to_external_projects(url: str) -> Dict[str, bool]:
             if url not in content:
                 items = re.findall(r'"(https://[^"]+)"', content)
                 new_count = len(items) + 1
-                content = re.sub(r'(\n\s*\];)', f',\n  "{url}"\\1', content)
+                content = re.sub(r'(\n\s*\];)', f',\n  "{url}"\\1', content, count=1)
                 content = re.sub(r'Total:\s*\d+\s*panels', f'Total: {new_count} panels', content)
                 with open(DUOLINGO_MJS_PATH, "w", encoding="utf-8") as f:
                     f.write(content)

@@ -340,11 +340,14 @@ async def sync_all_three_projects(new_active_panels: List[str]) -> Dict[str, Any
             mjs_lines = [
                 "// Auto-generated & verified active panels list",
                 f"// Total: {total_count} panels",
-                "export const PANEL_URLS = ["
+                "export const FIREBASE_PANELS = ["
             ]
             for u in all_urls:
                 mjs_lines.append(f'  "{u}",')
             mjs_lines.append("];")
+            mjs_lines.append("")
+            mjs_lines.append("// Alias for backwards compatibility")
+            mjs_lines.append("export const PANEL_URLS = FIREBASE_PANELS;")
             mjs_lines.append("")
             with open(DUOLINGO_MJS_PATH, "w", encoding="utf-8") as f:
                 f.write("\n".join(mjs_lines))
