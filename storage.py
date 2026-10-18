@@ -50,6 +50,9 @@ async def save_extracted_links(entries: List[Dict[str, Any]]) -> List[Dict[str, 
         return []
 
     async with file_lock:
+        if not seen_urls:
+            load_existing_urls()
+
         to_save: List[Dict[str, Any]] = []
         for entry in entries:
             url = entry.get("url", "").strip()

@@ -30,10 +30,13 @@ GENERAL_URL_REGEX = re.compile(
 
 def clean_url(url: str) -> str:
     cleaned = url.strip()
-    trailing_chars = ".,;:!?)]}\"\'>"
-    while cleaned and cleaned[-1] in trailing_chars:
+    strip_chars = ".,;:!?)]}\"'>*_|~`\\<([{"
+    while cleaned and cleaned[-1] in strip_chars:
         cleaned = cleaned[:-1]
+    while cleaned and cleaned[0] in strip_chars:
+        cleaned = cleaned[1:]
     return cleaned
+
 
 def normalize_panel_url(url: str, domain_target: str = None) -> str:
     """
@@ -53,7 +56,11 @@ def normalize_panel_url(url: str, domain_target: str = None) -> str:
 
     cleaned = cleaned.replace("://www.", "://")
 
+    if domain_target and domain_target.lower() not in cleaned.lower():
+        return ""
+
     # Validasi FirexPanel
+
     if "firexpanel.com" in cleaned.lower():
         if cleaned in ("https://firexpanel.com", "https://firexpanel.com/"):
             return ""

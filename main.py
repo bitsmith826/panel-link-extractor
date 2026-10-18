@@ -1,10 +1,24 @@
 import sys
 import os
+import subprocess
+
+# Auto-redirect ke venv jika dijalankan via python sistem biasa
+_current_dir = os.path.dirname(os.path.abspath(__file__))
+_venv_python = os.path.join(_current_dir, "venv", "Scripts", "python.exe")
+if os.path.exists(_venv_python) and sys.executable.lower() != _venv_python.lower():
+    try:
+        sys.exit(subprocess.run([_venv_python, os.path.abspath(__file__)] + sys.argv[1:]).returncode)
+    except KeyboardInterrupt:
+        sys.exit(0)
+
 import re
 import shutil
 import getpass
 import asyncio
+import argparse
 from datetime import datetime
+from typing import List, Dict, Any, Optional
+
 import qrcode
 from telethon import TelegramClient, events, utils
 from telethon.sessions import StringSession
@@ -29,21 +43,27 @@ import config
 import storage
 from extractor import extract_links_from_message
 import panel_generator
+import panel_validator
+import auto_hunter
+
 
 console = Console()
 
 TARGET_LIST = [
     {
+        "id": "firex",
         "name": "FirexPanel (Channel Backup)",
         "target": "https://t.me/+fHREaFYwZUwzODU1",
         "prefix": "firexpanel.com/"
     },
     {
+        "id": "annebella",
         "name": "AnneBellaPanel (@annebellapanel)",
         "target": "@annebellapanel",
         "prefix": "annebellapanel.vercel.app/"
     },
     {
+        "id": "rizzx",
         "name": "RizzxAura Panel (@RIZZxPANEL)",
         "target": "@RIZZxPANEL",
         "prefix": "rizzxaura.vercel.app/"
@@ -51,11 +71,11 @@ TARGET_LIST = [
 ]
 
 def print_banner(account_name: str = None, total_saved: int = 0):
-    info_text = f"[bold cyan]Telegram Panel Link Extractor[/bold cyan]"
+    info_text = "[bold cyan]Telegram Panel Link Extractor & Live Monitor[/bold cyan]"
     if account_name:
         sub_info = f"[dim]Akun: [bold white]{account_name}[/bold white] | Total Link Tersimpan: [bold green]{total_saved}[/bold green][/dim]"
     else:
-        sub_info = "[dim]Ekstraktor link panel otomatis dari channel Telegram[/dim]"
+        sub_info = "[dim]Ekstraktor & Listener link panel otomatis dari channel Telegram[/dim]"
     
     console.print(Panel(f"{info_text}\n{sub_info}", border_style="cyan", expand=False, box=box.ROUNDED))
 
@@ -70,7 +90,7 @@ def validate_credentials():
         )
         sys.exit(1)
 
-def backup_session(client):
+def backup_session(client: TelegramClient):
     try:
         os.makedirs("backups", exist_ok=True)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -118,7 +138,33 @@ async def resolve_target(client: TelegramClient, target_str: str):
     except Exception:
         return None
 
-async def scrape_target(client: TelegramClient, target_info: dict, existing_urls: set):
+async def create_telegram_client() -> TelegramClient:
+    """Inisialisasi TelegramClient dengan sesi tersimpan."""
+    validate_credentials()
+    session_target = config.SESSION_NAME
+    if config.STRING_SESSION:
+        session_target = StringSession(config.STRING_SESSION)
+
+    client = TelegramClient(
+        session_target,
+        config.API_ID,
+        config.API_HASH,
+        device_model="Desktop",
+        system_version="Windows 10 x64",
+        app_version="4.16.8",
+        lang_code="en",
+        system_lang_code="en"
+    )
+
+    await client.connect()
+    if not await client.is_user_authorized():
+        console.print("[bold red]Sesi belum login. Jalankan script secara manual untuk login terlebih dahulu.[/bold red]")
+        sys.exit(1)
+
+    backup_session(client)
+    return client
+
+async def scrape_target(client: TelegramClient, target_info: dict, existing_urls: set, limit: Optional[int] = None):
     target_str = target_info["target"]
     target_name = target_info["name"]
     target_prefix = target_info["prefix"]
@@ -133,7 +179,6 @@ async def scrape_target(client: TelegramClient, target_info: dict, existing_urls
     new_links_saved = 0
     duplicate_skipped = 0
 
-    # Tampilan progress bar bersih menggunakan Rich Progress
     with Progress(
         SpinnerColumn(spinner_name="dots"),
         TextColumn("[bold cyan]{task.description}[/bold cyan]"),
@@ -153,7 +198,7 @@ async def scrape_target(client: TelegramClient, target_info: dict, existing_urls
 
         batch_counter = 0
         try:
-            async for msg in client.iter_messages(entity):
+            async for msg in client.iter_messages(entity, limit=limit):
                 messages_scanned += 1
                 batch_counter += 1
 
@@ -223,7 +268,6 @@ async def scrape_target(client: TelegramClient, target_info: dict, existing_urls
         except Exception as e:
             console.print(f"[bold red]Error saat membaca {group_title}:[/bold red] {e}")
 
-    # Log rapi setelah selesai memindai channel ini
     console.print(
         f"  [bold green]✓[/bold green] [bold white]{group_title}[/bold white]: "
         f"[cyan]{messages_scanned}[/cyan] pesan dipindai | "
@@ -233,90 +277,134 @@ async def scrape_target(client: TelegramClient, target_info: dict, existing_urls
 
     return messages_scanned, new_links_saved, duplicate_skipped
 
-async def main():
-    console.clear()
+async def start_live_listener(client: TelegramClient, targets_to_run: List[dict]):
+    """
+    Mode Live Listener Daemon: Memantau pesan Telegram secara real-time.
+    Ketika pesan baru masuk di salah satu channel target, link langsung diekstrak dan disimpan.
+    """
+    console.print("\n[bold cyan]Menginisialisasi Live Real-Time Listener...[/bold cyan]")
+    
+    resolved_entities = []
+    entity_target_map = {}
+
+    for t in targets_to_run:
+        ent = await resolve_target(client, t["target"])
+        if ent:
+            peer_id = utils.get_peer_id(ent)
+            resolved_entities.append(ent)
+            entity_target_map[peer_id] = {
+                "title": getattr(ent, 'title', t["name"]),
+                "prefix": t["prefix"]
+            }
+            console.print(f"  [bold green]✓[/bold green] Terhubung ke: [bold white]{getattr(ent, 'title', t['name'])}[/bold white]")
+        else:
+            console.print(f"  [bold red]✗[/bold red] Gagal menghubungkan target: {t['name']}")
+
+    if not resolved_entities:
+        console.print("[bold red]Tidak ada channel target yang berhasil dihubungkan untuk live listener.[/bold red]")
+        return
+
     existing_urls = storage.load_existing_urls()
-    print_banner(total_saved=len(existing_urls))
-
-    # Menu Utama
-    console.print("[bold cyan]PILIH MENU UTAMA:[/bold cyan]")
-    console.print("  [bold green]1.[/bold green] [bold]Ekstrak Link Panel dari Telegram[/bold] (Scraper & Listener)")
-    console.print("  [bold green]2.[/bold green] [bold]Buat / Generate Link Web Panel[/bold] (dari File DB/Key atau Manual)")
-    console.print("  [bold red]0.[/bold red] Keluar\n")
-
-    main_choice = Prompt.ask("Pilih opsi menu", choices=["1", "2", "0"], default="1")
-    console.print()
-
-    if main_choice == "0":
-        console.print("[yellow]Program dihentikan. Sampai jumpa![/yellow]")
-        return
-
-    if main_choice == "2":
-        await panel_generator.run_panel_generator()
-        return
-
-    # Opsi 1: Ekstraksi dari Telegram
-    validate_credentials()
-
-    session_target = config.SESSION_NAME
-    if config.STRING_SESSION:
-        session_target = StringSession(config.STRING_SESSION)
-
-    client = TelegramClient(
-        session_target,
-        config.API_ID,
-        config.API_HASH,
-        device_model="Desktop",
-        system_version="Windows 10 x64",
-        app_version="4.16.8",
-        lang_code="en",
-        system_lang_code="en"
+    console.print(
+        Panel(
+            f"[bold green]Live Listener Aktif & Siap Memantau {len(resolved_entities)} Channel![/bold green]\n"
+            f"[dim]Total link tersimpan saat ini: [bold cyan]{len(existing_urls)}[/bold cyan] link\n"
+            "Setiap ada link baru yang dikirim di channel, link akan otomatis diekstrak & disimpan.\n"
+            "[yellow]Tekan Ctrl+C untuk menghentikan listener.[/yellow][/dim]",
+            border_style="green",
+            box=box.ROUNDED,
+            expand=False
+        )
     )
 
-    await client.connect()
-    if not await client.is_user_authorized():
-        console.print("[bold red]Sesi belum login. Jalankan script untuk login terlebih dahulu.[/bold red]")
-        sys.exit(1)
+    @client.on(events.NewMessage(chats=resolved_entities))
+    async def handler(event):
+        try:
+            msg = event.message
+            peer_id = utils.get_peer_id(event.chat)
+            info = entity_target_map.get(peer_id, {"title": "Unknown Channel", "prefix": ""})
+            group_title = info["title"]
+            target_prefix = info["prefix"]
 
-    backup_session(client)
-    me = await client.get_me()
+            text = msg.raw_text or msg.text or ""
+            keyword_check = "rizzxaura" if "rizzx" in target_prefix else ("annebellapanel" if "annebella" in target_prefix else "firexpanel")
+            
+            # Cek teks, entitas, atau tombol
+            has_match = keyword_check in text.lower()
+            if not has_match and msg.entities:
+                for ent in msg.entities:
+                    if hasattr(ent, 'url') and ent.url and keyword_check in ent.url.lower():
+                        has_match = True
+                        break
+            if not has_match and getattr(msg, 'buttons', None):
+                for row in msg.buttons:
+                    for btn in row:
+                        if getattr(btn, 'url', None) and keyword_check in btn.url.lower():
+                            has_match = True
+                            break
 
-    console.clear()
-    print_banner(account_name=me.first_name, total_saved=len(existing_urls))
+            if not has_match:
+                return
 
-    # Menu Pilihan Target Telegram
-    console.print("[bold cyan]Pilih Target Ekstraksi Telegram:[/bold cyan]")
-    console.print("  [bold green]1.[/bold green] [bold]Semua 3 Target Sekaligus[/bold] (Firex + AnneBella + RizzxAura) [yellow](Default)[/yellow]")
-    console.print("  [bold green]2.[/bold green] Hanya Channel [bold yellow]@RIZZxPANEL[/bold yellow] (rizzxaura.vercel.app)")
-    console.print("  [bold green]3.[/bold green] Hanya Channel [bold yellow]@annebellapanel[/bold yellow] (annebellapanel.vercel.app)")
-    console.print("  [bold green]4.[/bold green] Hanya Grup [bold yellow]FirexPanel[/bold yellow] (firexpanel.com)\n")
+            found_urls = extract_links_from_message(msg, target_prefix=target_prefix)
+            if not found_urls:
+                return
 
-    choice = Prompt.ask("Pilih opsi", choices=["1", "2", "3", "4"], default="1")
-    console.print()
+            date_str = msg.date.strftime("%Y-%m-%d %H:%M:%S") if msg.date else datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            entries_to_save = []
 
-    targets_to_run = []
-    if choice == "1":
-        targets_to_run = TARGET_LIST
-    elif choice == "2":
-        targets_to_run = [TARGET_LIST[2]]
-    elif choice == "3":
-        targets_to_run = [TARGET_LIST[1]]
-    elif choice == "4":
-        targets_to_run = [TARGET_LIST[0]]
+            for u in found_urls:
+                if u in storage.seen_urls:
+                    continue
+                entries_to_save.append({
+                    "url": u,
+                    "chat_id": peer_id,
+                    "chat_title": group_title,
+                    "message_id": msg.id,
+                    "timestamp": date_str,
+                    "snippet": text.strip()[:150]
+                })
 
+            if entries_to_save:
+                saved = await storage.save_extracted_links(entries_to_save)
+                for s in saved:
+                    console.print(
+                        f"[bold yellow][{date_str}][/bold yellow] "
+                        f"[bold green]★ LINK BARU DITEMUKAN[/bold green] "
+                        f"di [bold white]{group_title}[/bold white]:\n"
+                        f"  [cyan]{s['url']}[/cyan]"
+                    )
+        except Exception as e:
+            console.print(f"[bold red]Error pada event listener:[/bold red] {e}")
+
+    try:
+        await client.run_until_disconnected()
+    except asyncio.CancelledError:
+        console.print("[yellow]Live listener dihentikan.[/yellow]")
+
+def select_targets(choice_id: str) -> List[dict]:
+    if choice_id == "2" or choice_id == "rizzx":
+        return [TARGET_LIST[2]]
+    elif choice_id == "3" or choice_id == "annebella":
+        return [TARGET_LIST[1]]
+    elif choice_id == "4" or choice_id == "firex":
+        return [TARGET_LIST[0]]
+    return TARGET_LIST
+
+async def run_scraping_workflow(client: TelegramClient, targets_to_run: List[dict], limit: Optional[int] = None):
+    existing_urls = storage.load_existing_urls()
     total_scanned = 0
     total_added = 0
     total_dupes = 0
 
     for item in targets_to_run:
-        scanned, added, dupes = await scrape_target(client, item, existing_urls)
+        scanned, added, dupes = await scrape_target(client, item, existing_urls, limit=limit)
         total_scanned += scanned
         total_added += added
         total_dupes += dupes
 
     final_count = len(storage.seen_urls)
     
-    # Ringkasan Laporan Akhir yang Rapi
     console.print()
     summary_table = Table(box=box.ROUNDED, border_style="cyan", show_header=False)
     summary_table.add_column("Keterangan", style="bold white", width=34)
@@ -332,12 +420,150 @@ async def main():
     console.print(Panel(summary_table, title="[bold green]Ringkasan Ekstraksi Selesai[/bold green]", border_style="green", expand=False))
     console.print()
 
-    await client.disconnect()
+def parse_cli_args():
+    parser = argparse.ArgumentParser(description="Telegram Panel Link Extractor & Manager")
+    parser.add_argument("--mode", choices=["menu", "scrape", "listen", "hybrid", "validate", "generate", "auto-hunter", "scrapling-hunter", "paste-hunter"], default="menu", help="Mode eksekusi")
+    parser.add_argument("--target", choices=["all", "firex", "annebella", "rizzx"], default="all", help="Target channel Telegram")
+    parser.add_argument("--limit", type=int, default=None, help="Batas maksimal pesan riwayat yang dipindai")
+    parser.add_argument("--interval", type=int, default=60, help="Interval jeda antar siklus (detik) untuk auto-hunter")
+    parser.add_argument("--pages", type=int, default=None, help="Paksa jumlah halaman riwayat per channel untuk auto-hunter (menimpa dual-tier)")
+    parser.add_argument("--fast-pages", type=int, default=2, help="Jumlah halaman riwayat untuk siklus reguler Fast Scan (default: 2)")
+    parser.add_argument("--deep-pages", type=int, default=15, help="Jumlah halaman riwayat untuk siklus Deep Crawl (default: 15)")
+    parser.add_argument("--deep-interval", type=int, default=360, help="Jalankan Deep Crawl setiap N siklus (default: 360)")
+    parser.add_argument("--once", action="store_true", help="Jalankan hanya 1 siklus untuk auto-hunter")
+    return parser.parse_args()
+
+async def main():
+    args = parse_cli_args()
+    existing_urls = storage.load_existing_urls()
+
+    # Headless / CLI Direct execution
+    if args.mode != "menu":
+        if args.mode == "auto-hunter":
+            await auto_hunter.run_autonomous_hunter(
+                continuous=not args.once,
+                interval_seconds=args.interval,
+                fast_pages=args.fast_pages,
+                deep_pages=args.deep_pages,
+                deep_interval_cycles=args.deep_interval,
+                max_pages=args.pages
+            )
+            return
+
+        if args.mode == "scrapling-hunter":
+            import scrapling_hunter
+            await scrapling_hunter.run_scrapling_hunter(max_pages_per_channel=args.pages or 5)
+            return
+
+        if args.mode == "paste-hunter":
+            import scrapling_hunter
+            await scrapling_hunter.run_paste_hunter()
+            return
+
+        if args.mode == "validate":
+            await panel_validator.run_panel_validator_cli(limit=args.limit, non_interactive=True)
+            return
+
+        elif args.mode == "generate":
+            await panel_generator.run_panel_generator()
+            return
+
+        client = await create_telegram_client()
+        targets_to_run = select_targets(args.target)
+
+        if args.mode == "scrape":
+            await run_scraping_workflow(client, targets_to_run, limit=args.limit)
+            await client.disconnect()
+        elif args.mode == "listen":
+            await start_live_listener(client, targets_to_run)
+            await client.disconnect()
+        elif args.mode == "hybrid":
+            await run_scraping_workflow(client, targets_to_run, limit=args.limit)
+            await start_live_listener(client, targets_to_run)
+            await client.disconnect()
+        return
+
+    # Interactive Menu
+    console.clear()
+    print_banner(total_saved=len(existing_urls))
+
+    console.print("[bold cyan]PILIH MENU UTAMA:[/bold cyan]")
+    console.print("  [bold green]1.[/bold green] [bold]Ekstrak Riwayat Pesan Telegram[/bold] (Scraper Pesan Lama)")
+    console.print("  [bold green]2.[/bold green] [bold]Live Listener Telegram[/bold] (Monitoring Pesan Baru Secara Real-Time)")
+    console.print("  [bold green]3.[/bold green] [bold]Mode Hybrid[/bold] (Scrape Riwayat Dulu + Lanjut Live Listener)")
+    console.print("  [bold green]4.[/bold green] [bold]Buat / Generate Link Web Panel[/bold] (dari File DB/Key atau Manual)")
+    console.print("  [bold green]5.[/bold green] [bold]Validasi & Cek Status Panel / Database[/bold] (Health Checker)")
+    console.print("  [bold green]6.[/bold green] [bold]Autonomous Web Hunter[/bold] (100% Tanpa Login Telegram / Full Auto-Pilot)")
+    console.print("  [bold green]7.[/bold green] [bold]Scrapling & REA Stealth Hunter[/bold] (Reverse Engineering & Full Web Discovery)")
+    console.print("  [bold green]8.[/bold green] [bold]Paste & Code Drop Hunter[/bold] (Pastebin, Rentry, GitHub Gists & Telegra.ph)")
+    console.print("  [bold red]0.[/bold red] Keluar\n")
+
+    main_choice = Prompt.ask("Pilih opsi menu", choices=["1", "2", "3", "4", "5", "6", "7", "8", "0"], default="7")
+    console.print()
+
+    if main_choice == "0":
+        console.print("[yellow]Program dihentikan. Sampai jumpa![/yellow]")
+        return
+
+    if main_choice == "8":
+        import scrapling_hunter
+        await scrapling_hunter.run_paste_hunter()
+        return
+
+    if main_choice == "7":
+        import scrapling_hunter
+        await scrapling_hunter.run_scrapling_hunter()
+        return
+
+    if main_choice == "6":
+        await auto_hunter.run_autonomous_hunter()
+        return
+
+    if main_choice == "4":
+        await panel_generator.run_panel_generator()
+        return
+
+    if main_choice == "5":
+        await panel_validator.run_panel_validator_cli()
+        return
+
+
+    # Opsi 1, 2, atau 3 (Membutuhkan TelegramClient)
+    client = await create_telegram_client()
+    me = await client.get_me()
+
+    console.clear()
+    print_banner(account_name=me.first_name, total_saved=len(existing_urls))
+
+    console.print("[bold cyan]Pilih Target Ekstraksi Telegram:[/bold cyan]")
+    console.print("  [bold green]1.[/bold green] [bold]Semua 3 Target Sekaligus[/bold] (Firex + AnneBella + RizzxAura) [yellow](Default)[/yellow]")
+    console.print("  [bold green]2.[/bold green] Hanya Channel [bold yellow]@RIZZxPANEL[/bold yellow] (rizzxaura.vercel.app)")
+    console.print("  [bold green]3.[/bold green] Hanya Channel [bold yellow]@annebellapanel[/bold yellow] (annebellapanel.vercel.app)")
+    console.print("  [bold green]4.[/bold green] Hanya Grup [bold yellow]FirexPanel[/bold yellow] (firexpanel.com)\n")
+
+    choice = Prompt.ask("Pilih opsi", choices=["1", "2", "3", "4"], default="1")
+    console.print()
+    targets_to_run = select_targets(choice)
+
+    if main_choice == "1":
+        await run_scraping_workflow(client, targets_to_run)
+        await client.disconnect()
+    elif main_choice == "2":
+        await start_live_listener(client, targets_to_run)
+        await client.disconnect()
+    elif main_choice == "3":
+        await run_scraping_workflow(client, targets_to_run)
+        await start_live_listener(client, targets_to_run)
+        await client.disconnect()
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
-    except (KeyboardInterrupt, SystemExit):
-        console.print("\n[yellow]Proses dihentikan.[/yellow]")
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Proses dihentikan oleh pengguna.[/yellow]")
+    except SystemExit as se:
+        if se.code not in (0, None):
+            console.print(f"\n[yellow]Proses keluar dengan kode: {se.code}[/yellow]")
     except Exception as e:
         console.print(f"\n[bold red]Terjadi kesalahan:[/bold red] {e}")
+

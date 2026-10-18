@@ -51,6 +51,15 @@ def encode_multi_panel(panels: List[Tuple[str, str]], domain_base: str) -> str:
     b64 = base64.b64encode(json_str.encode("utf-8")).decode("utf-8")
     return f"{domain_base}/?m={b64}"
 
+def decode_panel_url(panel_url: str) -> List[Tuple[str, str]]:
+    """
+    Mendekode URL panel (baik single ?s= maupun multi ?m=) menjadi list pasangan (db_url, auth_key).
+    """
+    from panel_validator import parse_panel_credentials
+    creds = parse_panel_credentials(panel_url)
+    return [(c["db_url"], c["auth_key"]) for c in creds]
+
+
 def parse_panels_from_text(content: str) -> List[Tuple[str, str]]:
     """
     Mengekstrak pasangan (url, key) dari berbagai format teks:

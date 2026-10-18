@@ -1,0 +1,11 @@
+{
+  "name": "panel-link-extractor",
+  "version": "1.0.0",
+  "description": "Telegram Panel Link Extractor & Generator",
+  "scripts": {
+    "start": ".\\venv\\Scripts\\python.exe main.py"
+  },
+  "keywords": ["telegram", "telethon", "panel-extractor"],
+  "author": "bitsmith826",
+  "license": "ISC"
+}

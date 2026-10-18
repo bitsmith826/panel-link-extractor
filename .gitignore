@@ -12,11 +12,13 @@ backups/
 qr_login.png
 *.png
 
-# Output files
+# Output & Runtime Status files
 extracted_links.json
 extracted_links.txt
 generated_panels.txt
 *_panels.txt
+hunter_status.json
+*.log
 
 # Python cache & temporary files
 __pycache__/
